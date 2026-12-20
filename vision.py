@@ -34,6 +34,19 @@ def decode_jpeg(jpeg_bytes: bytes) -> np.ndarray | None:
     return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
+def _is_skin_blob(small_bgr: np.ndarray, cnt: np.ndarray) -> bool:
+    """Reject human faces/hands in auto mode using standard YCrCb skin-tone bounds."""
+    mask = np.zeros(small_bgr.shape[:2], dtype=np.uint8)
+    cv2.drawContours(mask, [cnt], -1, 255, -1)
+    ycrcb = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2YCrCb)
+    skin = cv2.inRange(ycrcb, (0, 133, 77), (255, 173, 127))
+    total = int(np.count_nonzero(mask))
+    if total == 0:
+        return False
+    skin_px = int(np.count_nonzero(cv2.bitwise_and(skin, mask)))
+    return (skin_px / total) > 0.40
+
+
 def _score_contour(
     cnt: np.ndarray,
     sw: int,
@@ -163,6 +176,9 @@ def detect_paper(
         for cnt in contours:
             scored = _score_contour(cnt, sw, sh, target_pt)
             if scored is None:
+                continue
+            # Never lock onto a face or hand in auto mode
+            if not locked_lab and _is_skin_blob(small, cnt):
                 continue
             sc, _ = scored
             if sc > best_score:

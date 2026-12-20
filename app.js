@@ -13,7 +13,7 @@ $("minInterval").value = LS.get("minInterval", "3.0");
 $("mirror").checked = LS.get("mirror", String(!isMobile)) === "true";
 $("speakOn").checked = LS.get("speak", "true") === "true";
 $("ghostOn").checked = LS.get("ghostOn", "true") === "true";
-$("ghostAlpha").value = LS.get("ghostAlpha", "0.55");
+$("ghostAlpha").value = LS.get("ghostAlpha", "0.78");
 $("apiKey").onchange = () => LS.set("key", $("apiKey").value.trim());
 $("model").onchange = () => LS.set("model", $("model").value.trim());
 $("minInterval").onchange = () => LS.set("minInterval", $("minInterval").value);
@@ -33,6 +33,47 @@ $("btnClose").onclick = () => $("settings").classList.remove("open");
 $("settings").onclick = (e) => { if (e.target.id === "settings") $("settings").classList.remove("open"); };
 
 const minIntervalMs = () => Math.max(1000, (parseFloat($("minInterval").value) || 3.0) * 1000);
+
+// ---------- origami animation sidebar ----------
+const ANIM_MAP = { "dog-face": "dog", "heart": "heart", "whale": "whale" };
+const PALETTE = ["#E0394F", "#E2622F", "#F0A12A", "#2BAA74", "#2F78D2", "#7B5CD6", "#C98A4B", "#2a2f3a"];
+const origamiPlayer = window.OrigamiPlayer && $("animCanvas") ? new OrigamiPlayer($("animCanvas")) : null;
+let activeAnimModel = null;
+
+function initSwatches() {
+  const row = $("swatchRow");
+  if (!row) return;
+  row.innerHTML = "";
+  PALETTE.forEach((c) => {
+    const b = document.createElement("button");
+    b.style.background = c;
+    b.dataset.c = c;
+    b.onclick = () => {
+      if (!activeAnimModel) return;
+      activeAnimModel.color = c;
+      syncSwatches();
+    };
+    row.appendChild(b);
+  });
+}
+function syncSwatches() {
+  const row = $("swatchRow");
+  if (!row || !activeAnimModel) return;
+  [...row.children].forEach((b) => b.classList.toggle("on", b.dataset.c.toLowerCase() === activeAnimModel.color.toLowerCase()));
+}
+initSwatches();
+if ($("btnReplayAnim")) $("btnReplayAnim").onclick = () => origamiPlayer?.replay();
+
+function loadAnimForPreset(presetId) {
+  const key = ANIM_MAP[presetId];
+  const m = key && window.OrigamiModels ? window.OrigamiModels[key] : null;
+  activeAnimModel = m;
+  if ($("animCard")) $("animCard").hidden = !m;
+  if (m && origamiPlayer) {
+    origamiPlayer.load(m);
+    syncSwatches();
+  }
+}
 
 // ---------- state ----------
 let plan = null;
@@ -83,6 +124,9 @@ function drawFrame(ctx, w, h) {
 }
 
 function render(t) {
+  if (origamiPlayer && activeAnimModel && $("animProgBar")) {
+    $("animProgBar").style.width = ((origamiPlayer.progress || 0) * 100) + "%";
+  }
   if (video.videoWidth) {
     if (view.width !== video.videoWidth || view.height !== video.videoHeight) {
       view.width = video.videoWidth; view.height = video.videoHeight;
@@ -101,6 +145,12 @@ function captureJpeg(maxW = 768, quality = 0.78, canvas = snap) {
 }
 
 function refB64() {
+  if (activeAnimModel && window.OrigamiPlayer?.snapshot) {
+    try {
+      const dataUrl = OrigamiPlayer.snapshot(activeAnimModel, stepIdx + 1, 512);
+      return dataUrl.split(",")[1];
+    } catch {}
+  }
   const img = $("ref");
   if (img.hidden || !img.naturalWidth) return null;
   try {
@@ -288,20 +338,24 @@ function drawOverlay(ctx, W, H, t) {
   const font = Math.max(14, Math.round(W / 40));
   const pulse = 0.65 + 0.35 * Math.sin(t / 200);
 
-  // 1) Live OpenCV on-paper overlay image (fold lines & arrows are baked cleanly into the diagram)
+  // 1) Live OpenCV on-paper overlay (live animated canvas when available, else ghost PNG)
   const hasCv = cvData && cvData.found;
   if (hasCv) {
-    // 1a) Translucent step diagram (with exact fold line & arrow) overlaid directly ON the paper
-    if ($("ghostOn").checked && ghostCanvas && cvData.bbox && cvData.bbox.length === 4) {
+    const overlaySrc = (activeAnimModel && $("animCanvas")?.width) ? $("animCanvas") : ghostCanvas;
+    if ($("ghostOn").checked && overlaySrc && cvData.bbox && cvData.bbox.length === 4) {
       cvSmooth.bbox = lerpArr(cvSmooth.bbox, cvData.bbox, 0.22);
       const [y0, x0, y1, x1] = cvSmooth.bbox;
       const bx = x0 * sx, by = y0 * sy, bw = (x1 - x0) * sx, bh = (y1 - y0) * sy;
-      const scale = Math.min(bw / ghostCanvas.width, bh / ghostCanvas.height);
-      const dw = ghostCanvas.width * scale, dh = ghostCanvas.height * scale;
+      // Scale up ~1.35x to compensate for canvas padding inside OrigamiPlayer so it fills the paper
+      const boost = activeAnimModel ? 1.35 : 1.15;
+      const scale = Math.min(bw / overlaySrc.width, bh / overlaySrc.height) * boost;
+      const dw = overlaySrc.width * scale, dh = overlaySrc.height * scale;
       const dx = bx + (bw - dw) / 2, dy = by + (bh - dh) / 2;
       ctx.save();
-      ctx.globalAlpha = parseFloat($("ghostAlpha").value) || 0.55;
-      ctx.drawImage(ghostCanvas, dx, dy, dw, dh);
+      ctx.globalAlpha = parseFloat($("ghostAlpha").value) || 0.78;
+      ctx.shadowColor = "rgba(0,0,0,0.45)";
+      ctx.shadowBlur = 14;
+      ctx.drawImage(overlaySrc, dx, dy, dw, dh);
       ctx.restore();
     } else if (!cvData.bbox) {
       cvSmooth.bbox = null;
@@ -599,6 +653,22 @@ function speak(text, interrupt = false) {
 }
 
 // ---------- plan / steps ----------
+function renderSideSteps() {
+  const box = $("sideSteps");
+  if (!box) return;
+  if (!plan) { box.innerHTML = ""; return; }
+  box.innerHTML = plan.steps.map((s, k) => {
+    const cls = k < stepIdx ? "done" : k === stepIdx ? "cur" : "";
+    const num = k < stepIdx ? "✓" : (k + 1);
+    return `<div class="sItem ${cls}" data-step="${k}"><div class="sNum">${num}</div><div class="sTxt"><b>${s.title}</b><span>${s.instruction}</span></div></div>`;
+  }).join("");
+  box.querySelectorAll(".sItem").forEach((el) => {
+    el.onclick = () => goToStep(Number(el.dataset.step));
+  });
+  const active = box.querySelector(".sItem.cur");
+  if (active) active.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
 function loadPlan(p) {
   plan = p; goToStep(0, false);
   $("planList").innerHTML = p.steps.map((s) => `<li><b>${s.title}</b> — ${s.instruction}</li>`).join("");
@@ -610,10 +680,15 @@ function goToStep(i, announce = true) {
   const s = plan.steps[stepIdx];
   $("stepbar").innerHTML = plan.steps.map((_, k) => `<div class="${k < stepIdx ? "done" : k === stepIdx ? "cur" : ""}"></div>`).join("");
   $("stepTitle").textContent = `${plan.name} · step ${stepIdx + 1}/${plan.steps.length}: ${s.title}`;
+  if (origamiPlayer && activeAnimModel) {
+    origamiPlayer.setStep(stepIdx);
+    if ($("animLabel")) $("animLabel").textContent = `Step ${stepIdx + 1}/${plan.steps.length} · ${s.title}`;
+  }
+  renderSideSteps();
   const img = $("ref");
   img.hidden = true;
   ghostCanvas = null;
-  if (s.image) {
+  if (s.image && !activeAnimModel) {
     img.onload = () => { img.hidden = false; buildGhostFromRef(img); };
     img.onerror = () => { img.hidden = true; ghostCanvas = null; };
     img.src = s.image;
@@ -630,10 +705,12 @@ $("preset").innerHTML =
 
 $("preset").onchange = () => {
   stopLive();
-  const p = window.PRESETS[$("preset").value];
+  const id = $("preset").value;
+  loadAnimForPreset(id);
+  const p = window.PRESETS[id];
   $("goal").hidden = !!p;
   if (p) loadPlan(structuredClone(p));
-  else { plan = null; $("stepbar").innerHTML = ""; $("stepTitle").textContent = "Type what you want to do, then Start."; }
+  else { plan = null; $("stepbar").innerHTML = ""; $("sideSteps").innerHTML = ""; $("stepTitle").textContent = "Type what you want to do, then Start."; }
 };
 $("goal").oninput = () => { if (!$("preset").value) plan = null; };
 
