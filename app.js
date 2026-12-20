@@ -22,12 +22,22 @@ $("speakOn").onchange = () => LS.set("speak", $("speakOn").checked);
 function syncGhostBtn() {
   const on = $("ghostOn").checked;
   $("btnGhost").textContent = on ? "👻 On" : "👻 Off";
-  $("btnGhost").style.background = on ? "#1d4ed8" : "#2b3140";
+  $("btnGhost").style.background = on ? "#2563eb" : "";
+  $("btnGhost").style.color = on ? "#ffffff" : "";
 }
 $("ghostOn").onchange = () => { LS.set("ghostOn", $("ghostOn").checked); syncGhostBtn(); };
 $("ghostAlpha").oninput = () => LS.set("ghostAlpha", $("ghostAlpha").value);
 $("btnGhost").onclick = () => { $("ghostOn").checked = !$("ghostOn").checked; $("ghostOn").onchange(); };
 syncGhostBtn();
+
+// ---------- theme (light / dark) ----------
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  if ($("btnTheme")) $("btnTheme").textContent = theme === "light" ? "🌙" : "☀️";
+  LS.set("theme", theme);
+}
+applyTheme(LS.get("theme", "dark"));
+if ($("btnTheme")) $("btnTheme").onclick = () => applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
 $("btnSettings").onclick = () => $("settings").classList.add("open");
 $("btnClose").onclick = () => $("settings").classList.remove("open");
 $("settings").onclick = (e) => { if (e.target.id === "settings") $("settings").classList.remove("open"); };
