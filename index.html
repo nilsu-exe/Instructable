@@ -65,7 +65,11 @@
   <div id="stage">
     <video id="video" autoplay playsinline muted></video>
     <canvas id="view"></canvas>
-    <div id="hud"><span id="status" class="pill">READY</span><span id="rate" class="pill">paused</span></div>
+    <div id="hud">
+      <span id="status" class="pill">READY</span>
+      <span id="cvPill" class="pill" style="background:rgba(0,0,0,.6);color:#22d3ee">CV: starting</span>
+      <span id="rate" class="pill">paused</span>
+    </div>
     <img id="ref" alt="" hidden />
     <div id="toast" hidden></div>
   </div>
@@ -103,7 +107,7 @@
     </div>
   </div>
 
-<script src="presets.js"></script>
-<script src="app.js"></script>
+<script src="presets.js?v=2"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>

@@ -1,8 +1,6 @@
 // ============================================================
-//  Live Co-Pilot — point a camera at anything, get live step-by-step
-//  guidance with the next move highlighted on screen.
-//
-//  Loop:  camera frame -> Gemini (vision + boxes) -> overlay + voice -> repeat
+//  Live Co-Pilot — Python OpenCV (real-time AR arrows & fold lines)
+//                  + Gemini (smart fold verification & spoken coaching)
 // ============================================================
 const $ = (id) => document.getElementById(id);
 const LS = { get: (k, d) => localStorage.getItem("lc_" + k) ?? d, set: (k, v) => localStorage.setItem("lc_" + k, v) };
@@ -10,8 +8,8 @@ const LS = { get: (k, d) => localStorage.getItem("lc_" + k) ?? d, set: (k, v) =>
 // ---------- settings ----------
 const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 $("apiKey").value = LS.get("key", "");
-$("model").value = LS.get("model", "gemini-flash-latest");
-$("minInterval").value = LS.get("minInterval", "1.5");
+$("model").value = LS.get("model", "gemini-2.5-flash-lite");
+$("minInterval").value = LS.get("minInterval", "3.0");
 $("mirror").checked = LS.get("mirror", String(!isMobile)) === "true";
 $("speakOn").checked = LS.get("speak", "true") === "true";
 $("apiKey").onchange = () => LS.set("key", $("apiKey").value.trim());
@@ -23,126 +21,28 @@ $("btnSettings").onclick = () => $("settings").classList.add("open");
 $("btnClose").onclick = () => $("settings").classList.remove("open");
 $("settings").onclick = (e) => { if (e.target.id === "settings") $("settings").classList.remove("open"); };
 
-const minIntervalMs = () => Math.max(500, (parseFloat($("minInterval").value) || 1.5) * 1000);
+const minIntervalMs = () => Math.max(1000, (parseFloat($("minInterval").value) || 3.0) * 1000);
 
 // ---------- state ----------
-let plan = null;            // { name, context, steps:[{title,instruction,looks_like,mistakes,image?}] }
+let plan = null;
 let stepIdx = 0;
 let live = false;
 let busy = false;
 let lastFb = null;
+let lastModelUsed = "";
 let mistakeStreak = 0, completeStreak = 0;
-let interval = 1500;        // adaptive: grows on rate limits, shrinks back on success
+let interval = 3000;
 let lastSendAt = 0, latency = 0;
 let wakeLock = null;
 
 // ============================================================
-//  PROMPTS
-// ============================================================
-const COACH_SYSTEM = `You are a live, hands-on coach looking through the user's camera in real time. You see a new frame every couple of seconds.
-The user's hands are busy, so your words are read aloud and your highlights are drawn on top of the live video.
-
-FEEDBACK RULES
-- do_this: exactly ONE concrete next physical move, as a command, max 12 words. ("Fold the bottom corner up to the top corner.")
-- Name parts by what is visible: "the top point", "the red wire", "the corner nearest you". Left/right = as seen in the image.
-- avoid_this: if something is wrong or about to go wrong, a short "Don't ..." warning. Else "".
-- A mistake that must be undone: do_this starts with "Undo"/"Unfold" and says how to redo it.
-- Step finished: step_complete=true, do_this = short praise.
-- Can't see (no object, hands covering it, blurry, too far): status "unclear" and tell them how to fix the view.
-- Only mark step_complete when the "done" criteria are clearly visible.
-
-HIGHLIGHT RULES (drawn on the video, so be precise)
-- highlights: 1-2 boxes on Image 1. kind "target" = the exact part to grab/touch/move next.
-  kind "destination" = where it should go. kind "warning" = the part that is wrong.
-- box_2d = [ymin, xmin, ymax, xmax], integers normalized 0-1000 relative to Image 1. Keep boxes tight.
-- arrow: if the move has a direction (fold, slide, rotate, plug in), give from=[y,x] on the part and to=[y,x] where it goes (0-1000). Leave it out if no motion.
-- label: 1-3 words ("this corner", "fold to here", "wrong side").
-- If status is "unclear", return empty highlights.`;
-
-const COACH_SCHEMA = {
-  type: "OBJECT",
-  properties: {
-    what_i_see: { type: "STRING" },
-    status: { type: "STRING", enum: ["done", "on_track", "mistake", "unclear"] },
-    step_complete: { type: "BOOLEAN" },
-    confidence: { type: "NUMBER" },
-    do_this: { type: "STRING" },
-    avoid_this: { type: "STRING" },
-    highlights: {
-      type: "ARRAY",
-      items: {
-        type: "OBJECT",
-        properties: {
-          label: { type: "STRING" },
-          kind: { type: "STRING", enum: ["target", "destination", "warning"] },
-          box_2d: { type: "ARRAY", items: { type: "INTEGER" } },
-        },
-        required: ["label", "kind", "box_2d"],
-      },
-    },
-    arrow: {
-      type: "OBJECT",
-      properties: {
-        from: { type: "ARRAY", items: { type: "INTEGER" } },
-        to: { type: "ARRAY", items: { type: "INTEGER" } },
-        label: { type: "STRING" },
-      },
-      required: ["from", "to", "label"],
-    },
-  },
-  required: ["what_i_see", "status", "step_complete", "confidence", "do_this", "avoid_this", "highlights"],
-  propertyOrdering: ["what_i_see", "status", "step_complete", "confidence", "do_this", "avoid_this", "highlights", "arrow"],
-};
-
-const PLAN_SYSTEM = `You turn a user's goal into a short plan of physical steps that a camera can verify one by one.
-Look at the image to see what they actually have, and adapt the plan to it.
-3-8 steps. Each step: short title, a one-sentence instruction (a command), what it visibly looks like when done, and 1-3 common mistakes written as "symptom -> fix".`;
-
-const PLAN_SCHEMA = {
-  type: "OBJECT",
-  properties: {
-    name: { type: "STRING" },
-    context: { type: "STRING" },
-    steps: {
-      type: "ARRAY",
-      items: {
-        type: "OBJECT",
-        properties: {
-          title: { type: "STRING" },
-          instruction: { type: "STRING" },
-          looks_like: { type: "STRING" },
-          mistakes: { type: "ARRAY", items: { type: "STRING" } },
-        },
-        required: ["title", "instruction", "looks_like", "mistakes"],
-      },
-    },
-  },
-  required: ["name", "context", "steps"],
-};
-
-function coachPrompt(hasRef) {
-  const s = plan.steps[stepIdx], prev = plan.steps[stepIdx - 1], next = plan.steps[stepIdx + 1];
-  return [
-    `TASK: ${plan.name}. ${plan.context || ""}`,
-    `CURRENT STEP ${stepIdx + 1}/${plan.steps.length}: "${s.title}"`,
-    `Instruction: ${s.instruction}`,
-    `Done looks like: ${s.looks_like}`,
-    `Common mistakes:\n${(s.mistakes || []).map((m) => "- " + m).join("\n")}`,
-    prev ? `Previous step (should already be done): ${prev.looks_like}` : "",
-    next ? `Next step: ${next.instruction}` : "This is the final step.",
-    lastFb ? `Your last instruction was: "${lastFb.do_this}" — check if they did it; don't repeat yourself word for word if they're mid-move.` : "",
-    mistakeStreak >= 2 ? "They keep struggling: break it into the very first tiny move and highlight exactly where to put their fingers." : "",
-    `Image 1 = LIVE camera frame (all coordinates refer to it).${hasRef ? " Image 2 = REFERENCE of this step done." : ""}`,
-  ].filter(Boolean).join("\n");
-}
-
-// ============================================================
-//  CAMERA + RENDER (video and overlay share one canvas = one coordinate system)
+//  CAMERA + CANVAS
 // ============================================================
 const video = $("video");
 const view = $("view");
 const vctx = view.getContext("2d");
 const snap = document.createElement("canvas");
+const cvSnap = document.createElement("canvas");
 const tiny = document.createElement("canvas");
 tiny.width = 64; tiny.height = 48;
 const tctx = tiny.getContext("2d", { willReadFrequently: true });
@@ -150,7 +50,7 @@ const tctx = tiny.getContext("2d", { willReadFrequently: true });
 async function startCamera(deviceId) {
   if (video.srcObject) video.srcObject.getTracks().forEach((t) => t.stop());
   const v = { width: { ideal: 1280 }, height: { ideal: 720 } };
-  if (deviceId) v.deviceId = { exact: deviceId }; else v.facingMode = { ideal: "environment" }; // phone: back camera
+  if (deviceId) v.deviceId = { exact: deviceId }; else v.facingMode = { ideal: "environment" };
   try {
     video.srcObject = await navigator.mediaDevices.getUserMedia({ video: v, audio: false });
     await video.play();
@@ -182,11 +82,11 @@ function render(t) {
   requestAnimationFrame(render);
 }
 
-function captureJpeg() {
-  const w = 768, h = Math.round((w * video.videoHeight) / video.videoWidth) || 432;
-  snap.width = w; snap.height = h;
-  drawFrame(snap.getContext("2d"), w, h); // same transform as the screen -> boxes line up
-  return snap.toDataURL("image/jpeg", 0.75).split(",")[1];
+function captureJpeg(maxW = 768, quality = 0.78, canvas = snap) {
+  const w = maxW, h = Math.round((w * video.videoHeight) / video.videoWidth) || Math.round(maxW * 0.5625);
+  canvas.width = w; canvas.height = h;
+  drawFrame(canvas.getContext("2d"), w, h);
+  return canvas.toDataURL("image/jpeg", quality).split(",")[1];
 }
 
 function refB64() {
@@ -201,126 +101,300 @@ function refB64() {
 }
 
 // ============================================================
-//  OVERLAY — animated boxes + arrow for the next move
+//  REAL-TIME OPENCV WEBSOCKET TRACKER (/ws/track)
+// ============================================================
+let cvWs = null;
+let cvInFlight = false;
+let cvData = null;        // latest guide from Python OpenCV
+let cvSmooth = { arrow: null, foldLine: null, points: [] };
+
+function connectTracker() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const url = `${proto}//${location.host}/ws/track`;
+  cvWs = new WebSocket(url);
+  cvWs.onopen = () => { $("cvPill").textContent = "CV: live"; };
+  cvWs.onmessage = (ev) => {
+    cvInFlight = false;
+    try {
+      cvData = JSON.parse(ev.data);
+      updateCvHud(cvData);
+    } catch {}
+  };
+  cvWs.onclose = () => {
+    cvInFlight = false;
+    $("cvPill").textContent = "CV: offline";
+    setTimeout(connectTracker, 2000);
+  };
+  cvWs.onerror = () => { cvInFlight = false; };
+}
+
+function updateCvHud(d) {
+  if (!d || !d.found) {
+    $("cvPill").textContent = "CV: no paper";
+    $("cvPill").style.color = "#f59e0b";
+    return;
+  }
+  $("cvPill").textContent = `CV: ${d.shape || "tracked"}`;
+  $("cvPill").style.color = d.local_status === "mistake" ? "#f59e0b" : "#22d3ee";
+
+  // Instant local OpenCV warning if a clear geometric mistake is spotted
+  if (d.local_status === "mistake" && d.local_hint) {
+    $("avoidThis").textContent = "⚠ " + d.local_hint;
+  } else if (d.local_hint && !lastFb) {
+    $("seen").textContent = d.local_hint;
+  }
+}
+
+// Stream lightweight frames to Python OpenCV at ~7 FPS
+setInterval(() => {
+  if (!video.videoWidth || !cvWs || cvWs.readyState !== 1 || cvInFlight) return;
+  cvInFlight = true;
+  cvWs.send(JSON.stringify({
+    jpeg_b64: captureJpeg(360, 0.6, cvSnap),
+    step_idx: stepIdx,
+    preset_id: $("preset").value || "",
+  }));
+}, 140);
+
+// ============================================================
+//  OVERLAY RENDERER (OpenCV live AR + Gemini boxes fallback)
 // ============================================================
 const KIND_COLOR = { target: "#22d3ee", destination: "#22c55e", warning: "#f59e0b" };
-let boxes = [];     // {cur:[y0,x0,y1,x1], tgt:[...], label, kind}
-let arrow = null;   // {cur:[fy,fx,ty,tx], tgt:[...], label}
-let overlayAt = 0;
+let aiBoxes = [];
+let aiArrow = null;
+let aiOverlayAt = 0;
 const c1000 = (n) => Math.max(0, Math.min(1000, Number(n) || 0));
 
-function setOverlay(fb) {
+function setAiOverlay(fb) {
   const hs = (fb.highlights || []).filter((h) => Array.isArray(h.box_2d) && h.box_2d.length === 4).slice(0, 3);
-  boxes = hs.map((h, i) => {
+  aiBoxes = hs.map((h, i) => {
     let [y0, x0, y1, x1] = h.box_2d.map(c1000);
     const t = [Math.min(y0, y1), Math.min(x0, x1), Math.max(y0, y1), Math.max(x0, x1)];
-    const prev = boxes[i];
+    const prev = aiBoxes[i];
     return { cur: prev ? prev.cur : t.slice(), tgt: t, label: h.label || "", kind: KIND_COLOR[h.kind] ? h.kind : "target" };
   });
   const a = fb.arrow;
   if (a && a.from?.length === 2 && a.to?.length === 2) {
     const t = [...a.from, ...a.to].map(c1000);
-    arrow = { cur: arrow ? arrow.cur : t.slice(), tgt: t, label: a.label || "" };
-  } else arrow = null;
-  overlayAt = Date.now();
+    aiArrow = { cur: aiArrow ? aiArrow.cur : t.slice(), tgt: t, label: a.label || "" };
+  } else aiArrow = null;
+  aiOverlayAt = Date.now();
 }
-function clearOverlay() { boxes = []; arrow = null; }
+function clearOverlay() { aiBoxes = []; aiArrow = null; cvSmooth = { arrow: null, foldLine: null, points: [] }; }
+
+function lerpArr(cur, tgt, alpha = 0.28) {
+  if (!cur || cur.length !== tgt.length) return tgt.slice();
+  return cur.map((v, i) => v + (tgt[i] - v) * alpha);
+}
 
 function drawOverlay(ctx, W, H, t) {
-  if (!boxes.length && !arrow) return;
-  const age = Date.now() - overlayAt;
-  const fade = Math.max(0.3, Math.min(1, 1 - (age - 5000) / 5000)); // dims when stale
-  const pulse = 0.65 + 0.35 * Math.sin(t / 220);
-  const sx = W / 1000, sy = H / 1000, lw = Math.max(3, W / 220);
-  const font = Math.max(14, Math.round(W / 42));
+  const sx = W / 1000, sy = H / 1000;
+  const lw = Math.max(3, W / 210);
+  const font = Math.max(14, Math.round(W / 40));
+  const pulse = 0.65 + 0.35 * Math.sin(t / 200);
 
-  for (const b of boxes) {
-    for (let k = 0; k < 4; k++) b.cur[k] += (b.tgt[k] - b.cur[k]) * 0.2; // smooth glide
+  // 1) Live OpenCV polygon + fold line + arrow + glowing corner markers
+  const hasCv = cvData && cvData.found;
+  if (hasCv) {
+    // Paper contour outline
+    if (cvData.polygon && cvData.polygon.length >= 3) {
+      ctx.save();
+      ctx.strokeStyle = cvData.local_status === "mistake" ? "#f59e0b" : "rgba(34,211,238,0.85)";
+      ctx.lineWidth = lw * 0.9;
+      ctx.beginPath();
+      cvData.polygon.forEach(([py, px], idx) => {
+        if (idx === 0) ctx.moveTo(px * sx, py * sy);
+        else ctx.lineTo(px * sx, py * sy);
+      });
+      ctx.closePath();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Dashed fold crease line
+    if (cvData.fold_line && cvData.fold_line.length === 4) {
+      cvSmooth.foldLine = lerpArr(cvSmooth.foldLine, cvData.fold_line, 0.3);
+      const [y1, x1, y2, x2] = cvSmooth.foldLine;
+      ctx.save();
+      ctx.strokeStyle = "rgba(255,255,255,0.85)";
+      ctx.lineWidth = lw;
+      ctx.setLineDash([lw * 3, lw * 2.5]);
+      ctx.beginPath();
+      ctx.moveTo(x1 * sx, y1 * sy);
+      ctx.lineTo(x2 * sx, y2 * sy);
+      ctx.stroke();
+      ctx.restore();
+    } else {
+      cvSmooth.foldLine = null;
+    }
+
+    // OpenCV animated arrow
+    if (cvData.arrow && cvData.arrow.from && cvData.arrow.to) {
+      const tgt = [...cvData.arrow.from, ...cvData.arrow.to];
+      cvSmooth.arrow = lerpArr(cvSmooth.arrow, tgt, 0.3);
+      drawArrow(ctx, cvSmooth.arrow, cvData.arrow.label || "", sx, sy, lw, font, t, 1.0);
+    } else {
+      cvSmooth.arrow = null;
+    }
+
+    // OpenCV corner / landmark dots
+    const pts = cvData.points || [];
+    pts.forEach((p, idx) => {
+      const prev = cvSmooth.points[idx];
+      const cur = lerpArr(prev, p.pos, 0.3);
+      cvSmooth.points[idx] = cur;
+      const cx = cur[1] * sx, cy = cur[0] * sy;
+      const col = KIND_COLOR[p.kind] || "#22d3ee";
+      const r = lw * (2.6 + 1.1 * pulse);
+      ctx.save();
+      ctx.strokeStyle = col; ctx.fillStyle = col;
+      ctx.shadowColor = col; ctx.shadowBlur = 20 * pulse;
+      ctx.lineWidth = lw;
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+      ctx.globalAlpha = 0.25; ctx.fill();
+      ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+      ctx.beginPath(); ctx.arc(cx, cy, lw * 1.1, 0, Math.PI * 2); ctx.fill();
+      if (p.label) pillLabel(ctx, p.label, cx - font * 2, cy - r - font * 0.4, col, font);
+      ctx.restore();
+    });
+    if (cvSmooth.points.length > pts.length) cvSmooth.points.length = pts.length;
+  }
+
+  // 2) Gemini boxes/arrows (used in "Any task" mode when OpenCV has no step-specific guide)
+  const useAiOverlay = !$("preset").value;
+  if (!useAiOverlay || (!aiBoxes.length && !aiArrow)) return;
+
+  const age = Date.now() - aiOverlayAt;
+  const fade = Math.max(0.3, Math.min(1, 1 - (age - 5000) / 5000));
+
+  for (const b of aiBoxes) {
+    for (let k = 0; k < 4; k++) b.cur[k] += (b.tgt[k] - b.cur[k]) * 0.2;
     const [y0, x0, y1, x1] = b.cur;
     const x = x0 * sx, y = y0 * sy, w = (x1 - x0) * sx, h = (y1 - y0) * sy;
     const col = KIND_COLOR[b.kind];
     ctx.save();
     ctx.globalAlpha = fade;
-    ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.shadowColor = col; ctx.shadowBlur = 25 * pulse;
+    ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.shadowColor = col; ctx.shadowBlur = 22 * pulse;
     ctx.beginPath();
     ctx.roundRect ? ctx.roundRect(x, y, w, h, lw * 3) : ctx.rect(x, y, w, h);
     ctx.stroke();
-    ctx.globalAlpha = fade * 0.15 * pulse; ctx.fillStyle = col; ctx.fill();
+    ctx.globalAlpha = fade * 0.14 * pulse; ctx.fillStyle = col; ctx.fill();
     ctx.globalAlpha = fade; ctx.shadowBlur = 0;
     if (b.label) pillLabel(ctx, b.label, x, y < font * 1.8 ? y + h + font * 1.5 : y - font * 0.5, col, font);
     ctx.restore();
   }
-
-  if (arrow) {
-    for (let k = 0; k < 4; k++) arrow.cur[k] += (arrow.tgt[k] - arrow.cur[k]) * 0.2;
-    const [fy, fx, ty, tx] = arrow.cur;
-    const ax = fx * sx, ay = fy * sy, bx = tx * sx, by = ty * sy;
-    const ang = Math.atan2(by - ay, bx - ax), head = lw * 5;
-    ctx.save();
-    ctx.globalAlpha = fade;
-    ctx.strokeStyle = ctx.fillStyle = "#ffffff"; ctx.shadowColor = "#22d3ee"; ctx.shadowBlur = 18;
-    ctx.lineWidth = lw * 1.4; ctx.lineCap = "round";
-    ctx.setLineDash([lw * 4, lw * 3]); ctx.lineDashOffset = -t / 25; // marching = direction of motion
-    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx - Math.cos(ang) * head * 0.8, by - Math.sin(ang) * head * 0.8); ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.beginPath(); ctx.moveTo(bx, by);
-    ctx.lineTo(bx - head * Math.cos(ang - 0.45), by - head * Math.sin(ang - 0.45));
-    ctx.lineTo(bx - head * Math.cos(ang + 0.45), by - head * Math.sin(ang + 0.45));
-    ctx.closePath(); ctx.fill();
-    ctx.shadowBlur = 0;
-    if (arrow.label) pillLabel(ctx, arrow.label, (ax + bx) / 2, (ay + by) / 2 - font * 0.6, "#ffffff", font);
-    ctx.restore();
+  if (aiArrow) {
+    for (let k = 0; k < 4; k++) aiArrow.cur[k] += (aiArrow.tgt[k] - aiArrow.cur[k]) * 0.2;
+    drawArrow(ctx, aiArrow.cur, aiArrow.label, sx, sy, lw, font, t, fade);
   }
+}
+
+function drawArrow(ctx, coords, label, sx, sy, lw, font, t, alpha) {
+  const [fy, fx, ty, tx] = coords;
+  const ax = fx * sx, ay = fy * sy, bx = tx * sx, by = ty * sy;
+  if (Math.hypot(bx - ax, by - ay) < 12) return;
+  const ang = Math.atan2(by - ay, bx - ax), head = lw * 5.2;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = ctx.fillStyle = "#ffffff";
+  ctx.shadowColor = "#22d3ee"; ctx.shadowBlur = 18;
+  ctx.lineWidth = lw * 1.5; ctx.lineCap = "round";
+  ctx.setLineDash([lw * 4, lw * 3]); ctx.lineDashOffset = -t / 22;
+  ctx.beginPath(); ctx.moveTo(ax, ay);
+  ctx.lineTo(bx - Math.cos(ang) * head * 0.75, by - Math.sin(ang) * head * 0.75);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.beginPath(); ctx.moveTo(bx, by);
+  ctx.lineTo(bx - head * Math.cos(ang - 0.45), by - head * Math.sin(ang - 0.45));
+  ctx.lineTo(bx - head * Math.cos(ang + 0.45), by - head * Math.sin(ang + 0.45));
+  ctx.closePath(); ctx.fill();
+  ctx.shadowBlur = 0;
+  if (label) pillLabel(ctx, label, (ax + bx) / 2 - font * 2, (ay + by) / 2 - font * 0.6, "#ffffff", font);
+  ctx.restore();
 }
 
 function pillLabel(ctx, text, x, y, col, font) {
   ctx.font = `800 ${font}px system-ui, sans-serif`;
   const w = ctx.measureText(text).width + font, h = font * 1.5;
   x = Math.max(4, Math.min(ctx.canvas.width - w - 4, x));
+  y = Math.max(h + 4, Math.min(ctx.canvas.height - 6, y));
   ctx.fillStyle = col;
   ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, y - h + font * 0.35, w, h, h / 2) : ctx.rect(x, y - h + font * 0.35, w, h); ctx.fill();
   ctx.fillStyle = "#06121a"; ctx.fillText(text, x + font / 2, y);
 }
 
 // ============================================================
-//  GEMINI
+//  BACKEND GEMINI CALLS (with timeout + auto-fallback on 503/429)
 // ============================================================
-async function gemini(system, parts, schema) {
-  const key = $("apiKey").value.trim();
-  if (!key) { $("settings").classList.add("open"); throw new Error("Add your free Gemini API key in ⚙ settings."); }
-  const model = $("model").value.trim() || "gemini-flash-latest";
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: system }] },
-      contents: [{ role: "user", parts }],
-      generationConfig: { temperature: 0.2, responseMimeType: "application/json", responseSchema: schema },
-    }),
-  });
-  if (!res.ok) { const e = new Error(`Gemini ${res.status}: ${(await res.text()).slice(0, 180)}`); e.status = res.status; throw e; }
-  const data = await res.json();
-  const text = (data.candidates?.[0]?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || "").join("");
-  return JSON.parse(text);
+async function postJson(url, body, timeoutMs = 22000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const e = new Error(data.detail || `Server ${res.status}`);
+      e.status = res.status;
+      throw e;
+    }
+    return data;
+  } catch (e) {
+    if (e.name === "AbortError") {
+      const te = new Error("Request timed out — retrying shortly.");
+      te.status = 504;
+      throw te;
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function coachOnce() {
   if (busy || !plan || !video.videoWidth) return;
+  const key = $("apiKey").value.trim();
+  if (!key) { $("settings").classList.add("open"); toast("Paste your free Gemini API key in ⚙ settings.", 3000); return; }
+
   busy = true;
   const sentAt = Date.now(), stepAtSend = stepIdx;
   lastSendAt = sentAt; sentTiny = grabTiny();
+  updateRate();
   try {
-    const ref = refB64();
-    const parts = [{ text: coachPrompt(!!ref) }, { inline_data: { mime_type: "image/jpeg", data: captureJpeg() } }];
-    if (ref) parts.push({ inline_data: { mime_type: "image/jpeg", data: ref } });
-    const fb = await gemini(COACH_SYSTEM, parts, COACH_SCHEMA);
+    const res = await postJson("/api/coach", {
+      image_b64: captureJpeg(768, 0.8),
+      step_idx: stepIdx,
+      preset_id: $("preset").value || "",
+      plan,
+      last_instruction: lastFb?.do_this || "",
+      mistake_streak: mistakeStreak,
+      ref_b64: refB64(),
+      api_key: key,
+      model: $("model").value.trim() || "gemini-2.5-flash-lite",
+    });
     latency = Date.now() - sentAt;
+    lastModelUsed = res.model_used || "";
     interval = Math.max(minIntervalMs(), interval * 0.85);
-    if (stepIdx !== stepAtSend) return; // user skipped meanwhile -> stale answer
-    handleFeedback(fb);
+    if (stepIdx !== stepAtSend) return;
+    handleFeedback(res.feedback);
   } catch (e) {
-    if (e.status === 429) { interval = Math.min(interval * 2, 15000); log("rate limited, slowing to " + (interval / 1000).toFixed(1) + "s"); }
-    else { setStatus("ERROR", "var(--red)"); $("doThis").textContent = e.message; log("error: " + e.message); }
+    if ([429, 500, 502, 503, 504].includes(e.status)) {
+      interval = Math.min(interval * 1.6, 12000);
+      log(`Gemini busy (${e.status}), slowing to ${(interval / 1000).toFixed(1)}s — OpenCV still live`);
+      if (cvData && cvData.found && cvData.local_hint) {
+        $("seen").textContent = `OpenCV: ${cvData.local_hint} (Gemini retrying in ${(interval / 1000).toFixed(0)}s)`;
+      } else {
+        $("seen").textContent = "Gemini busy right now — retrying automatically (OpenCV arrows still live).";
+      }
+    } else {
+      setStatus("ERROR", "var(--red)");
+      $("doThis").textContent = e.message;
+      log("error: " + e.message);
+    }
   } finally {
     busy = false;
     updateRate();
@@ -329,9 +403,8 @@ async function coachOnce() {
 
 function handleFeedback(fb) {
   lastFb = fb;
-  log(`[${stepIdx + 1}] ${fb.status} ${Math.round((fb.confidence ?? 0) * 100)}% — ${fb.do_this}${fb.avoid_this ? " | " + fb.avoid_this : ""}`);
+  log(`[${stepIdx + 1}] (${lastModelUsed}) ${fb.status} ${Math.round((fb.confidence ?? 0) * 100)}% — ${fb.do_this}${fb.avoid_this ? " | " + fb.avoid_this : ""}`);
   if (!fb.step_complete) completeStreak = 0;
-  // Advance when clearly done, or "done" twice in a row (avoids one lucky false positive)
   const done = fb.step_complete && ((fb.confidence ?? 1) >= 0.75 || ++completeStreak >= 2);
   if (done) {
     completeStreak = 0;
@@ -349,16 +422,15 @@ function handleFeedback(fb) {
     return;
   }
   if (fb.status === "mistake") mistakeStreak++;
-  setOverlay(fb);
+  setAiOverlay(fb);
   showFeedback(fb);
   maybeSpeak(fb);
 }
 
 // ============================================================
-//  LIVE LOOP — sends a new frame as soon as the last answer is back,
-//  but skips frames when nothing changed (saves free-tier quota).
+//  SMART GEMINI SCHEDULER (only asks Gemini when hands settle)
 // ============================================================
-let prevTiny = null, sentTiny = null, motion = 0;
+let prevTiny = null, sentTiny = null, motion = 0, stillSince = 0;
 function grabTiny() {
   if (!video.videoWidth) return null;
   tctx.drawImage(video, 0, 0, 64, 48);
@@ -374,20 +446,27 @@ function diff(a, b) {
 setInterval(() => {
   const cur = grabTiny();
   if (!cur) return;
-  motion = motion * 0.6 + diff(cur, prevTiny) * 0.4;
+  const m = diff(cur, prevTiny);
+  motion = motion * 0.6 + m * 0.4;
   prevTiny = cur;
+  const now = Date.now();
+  if (m > 5) stillSince = now;
   if (!live || busy) return;
-  const since = Date.now() - lastSendAt;
+
+  const since = now - lastSendAt;
   const changed = diff(cur, sentTiny);
+  const settled = (now - stillSince) > 700;     // hands paused / pulled back
   const due = since >= interval;
-  const worth = changed > 4 || since > 6000 || !lastFb;  // something moved, or heartbeat
-  const tooShaky = motion > 30 && since < 4000;           // camera whipping around -> wait a beat
-  if (due && worth && !tooShaky) coachOnce();
-}, 120);
+  const worth = changed > 5 || since > 9000 || !lastFb;
+  if (due && worth && (settled || since > 7000)) coachOnce();
+}, 150);
 
 function updateRate() {
   $("rate").className = "pill" + (live ? " on" : "");
-  $("rate").textContent = live ? `LIVE · ${(latency / 1000).toFixed(1)}s · every ${(interval / 1000).toFixed(1)}s` : "paused";
+  const m = lastModelUsed ? lastModelUsed.replace("gemini-", "") : "AI";
+  $("rate").textContent = live
+    ? `${busy ? "checking…" : "LIVE"} · ${m} · ${(latency / 1000).toFixed(1)}s`
+    : "paused";
 }
 
 async function startLive() {
@@ -429,7 +508,6 @@ function log(msg) {
   $("log").prepend(d);
 }
 
-// Speech: a new frame arrives every ~2s, so only talk when the advice actually changes.
 let lastSpoken = { text: "", at: 0, status: "" };
 const words = (s) => new Set(s.toLowerCase().replace(/[^a-z0-9 ]/g, "").split(/\s+/).filter((w) => w.length > 2));
 function similar(a, b) {
@@ -442,11 +520,11 @@ function maybeSpeak(fb) {
   const text = fb.status === "mistake" && fb.avoid_this ? `${fb.avoid_this} ${fb.do_this}` : fb.do_this;
   const since = Date.now() - lastSpoken.at;
   const newMistake = fb.status === "mistake" && lastSpoken.status !== "mistake";
-  if (newMistake) return speak(text, true);                    // interrupt for a new mistake
-  if (speechSynthesis.speaking) return;                         // let the current sentence finish
-  if (fb.status === "unclear" && since < 7000) return;          // don't nag about the view
+  if (newMistake) return speak(text, true);
+  if (speechSynthesis.speaking) return;
+  if (fb.status === "unclear" && since < 7000) return;
   if (!similar(text, lastSpoken.text) && since > 2500) return speak(text);
-  if (since > 15000) return speak(text);                        // gentle reminder if stuck
+  if (since > 15000) return speak(text);
 }
 function speak(text, interrupt = false) {
   if (!$("speakOn").checked || !text) return;
@@ -478,29 +556,38 @@ function goToStep(i, announce = true) {
   }
 }
 
-// presets dropdown
-$("preset").innerHTML = `<option value="">✨ Any task</option>` +
-  Object.entries(window.PRESETS || {}).map(([k, p]) => `<option value="${k}">${p.name}</option>`).join("");
+$("preset").innerHTML =
+  Object.entries(window.PRESETS || {}).map(([k, p]) => `<option value="${k}">${p.name}</option>`).join("") +
+  `<option value="">✨ Any task</option>`;
+
 $("preset").onchange = () => {
   stopLive();
   const p = window.PRESETS[$("preset").value];
   $("goal").hidden = !!p;
-  if (p) loadPlan(structuredClone(p)); else { plan = null; $("stepbar").innerHTML = ""; $("stepTitle").textContent = "Type what you want to do, then Start."; }
+  if (p) loadPlan(structuredClone(p));
+  else { plan = null; $("stepbar").innerHTML = ""; $("stepTitle").textContent = "Type what you want to do, then Start."; }
 };
 $("goal").oninput = () => { if (!$("preset").value) plan = null; };
 
 $("btnStart").onclick = async () => {
-  speechSynthesis.speak(new SpeechSynthesisUtterance("")); // unlock audio on mobile (needs a tap)
+  speechSynthesis.speak(new SpeechSynthesisUtterance(""));
   if (live) return stopLive();
   if (!plan) {
     const goal = $("goal").value.trim();
     if (!goal) { $("goal").focus(); return; }
     if (!video.videoWidth) return toast("Camera not ready yet.", 2000);
+    const key = $("apiKey").value.trim();
+    if (!key) { $("settings").classList.add("open"); return; }
     toast("🧠 Planning steps for:<br>" + goal);
     try {
-      const p = await gemini(PLAN_SYSTEM, [{ text: `User's goal: "${goal}"` }, { inline_data: { mime_type: "image/jpeg", data: captureJpeg() } }], PLAN_SCHEMA);
-      if (!p.steps?.length) throw new Error("No steps returned");
-      loadPlan(p);
+      const res = await postJson("/api/plan", {
+        goal,
+        image_b64: captureJpeg(768, 0.8),
+        api_key: key,
+        model: $("model").value.trim() || "gemini-2.5-flash",
+      });
+      if (!res.plan?.steps?.length) throw new Error("No steps returned");
+      loadPlan(res.plan);
       $("toast").hidden = true;
     } catch (e) { toast("Couldn't plan: " + e.message, 5000); return; }
   }
@@ -532,7 +619,7 @@ $("voiceIn").onchange = () => {
   if ($("voiceIn").checked) {
     rec = new SR(); rec.continuous = true; rec.lang = "en-US";
     rec.onresult = (ev) => {
-      if (speechSynthesis.speaking) return; // ignore our own voice
+      if (speechSynthesis.speaking) return;
       const said = ev.results[ev.results.length - 1][0].transcript.toLowerCase();
       if (/\b(next|skip)\b/.test(said)) goToStep(stepIdx + 1);
       else if (/\b(back|previous)\b/.test(said)) goToStep(stepIdx - 1);
@@ -549,4 +636,5 @@ $("voiceIn").onchange = () => {
 // ---------- boot ----------
 $("preset").onchange();
 startCamera(LS.get("cam", undefined));
+connectTracker();
 requestAnimationFrame(render);
