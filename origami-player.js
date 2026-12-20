@@ -391,6 +391,41 @@
       if (lineA > 0) drawFoldLine(ctx, plan, box, V, lineA, scale);
       if (arrowA > 0) drawArrow(ctx, plan, V, arrowA, scale);
     }
+    getPaperCanvasRect() {
+      if (!this.built) return null;
+      const w = this.canvas.width || 400, h = this.canvas.height || 400;
+      const faces = this.built.states[Math.min(this.step, this.stepCount)];
+      const curBox = bbox(faces);
+      const V = makeView(w, h, this.built.box, 0.13);
+      const tl = V(curBox.x0, curBox.y1), br = V(curBox.x1, curBox.y0);
+      return { x: tl[0], y: tl[1], w: Math.max(1, br[0] - tl[0]), h: Math.max(1, br[1] - tl[1]) };
+    }
+    getCreaseLine() {
+      if (!this.built || this.step >= this.stepCount) return null;
+      const plan = this.built.plans[this.step];
+      if (!plan || plan.kind === 'turn') return null;
+      // Map the crease line relative to the CURRENT folded paper's tight bbox (not the unfolded diamond!)
+      const curBox = bbox(this.built.states[this.step]);
+      const bw = Math.max(1e-6, curBox.x1 - curBox.x0);
+      const bh = Math.max(1e-6, curBox.y1 - curBox.y0);
+      const big = Math.max(bw, bh);
+      const c = [(curBox.x0 + curBox.x1) / 2, (curBox.y0 + curBox.y1) / 2];
+      const t0 = dot(sub(c, plan.line.p), plan.line.u);
+      const a = add(plan.line.p, mul(plan.line.u, t0 - big * 0.85));
+      const b = add(plan.line.p, mul(plan.line.u, t0 + big * 0.85));
+      const toRel = (p) => [(p[0] - curBox.x0) / bw, (curBox.y1 - p[1]) / bh];
+      const A = toRel(a), B = toRel(b);
+      // Midpoint clamped inside [0.1..0.9] for placing the label pill cleanly on the paper
+      const m = add(plan.line.p, mul(plan.line.u, t0));
+      const M = toRel(m);
+      return {
+        x1: A[0], y1: A[1], x2: B[0], y2: B[1],
+        mx: Math.max(0.15, Math.min(0.85, M[0])),
+        my: Math.max(0.15, Math.min(0.85, M[1])),
+        mountain: plan.dir < 0,
+        kind: plan.kind,
+      };
+    }
     destroy() { cancelAnimationFrame(this._raf); this._raf = null; }
   }
 

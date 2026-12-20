@@ -338,26 +338,37 @@ function drawOverlay(ctx, W, H, t) {
   const font = Math.max(14, Math.round(W / 40));
   const pulse = 0.65 + 0.35 * Math.sin(t / 200);
 
-  // 1) Live OpenCV on-paper overlay (live animated canvas when available, else ghost PNG)
+  // 1) Live OpenCV on-paper overlay + exact crease line mapped directly onto the current paper bbox
   const hasCv = cvData && cvData.found;
   if (hasCv) {
     const overlaySrc = (activeAnimModel && $("animCanvas")?.width) ? $("animCanvas") : ghostCanvas;
-    if ($("ghostOn").checked && overlaySrc && cvData.bbox && cvData.bbox.length === 4) {
+    let bx = 0, by = 0, bw = 0, bh = 0, hasBox = false;
+    if (cvData.bbox && cvData.bbox.length === 4) {
       cvSmooth.bbox = lerpArr(cvSmooth.bbox, cvData.bbox, 0.22);
       const [y0, x0, y1, x1] = cvSmooth.bbox;
-      const bx = x0 * sx, by = y0 * sy, bw = (x1 - x0) * sx, bh = (y1 - y0) * sy;
-      // Scale up ~1.35x to compensate for canvas padding inside OrigamiPlayer so it fills the paper
-      const boost = activeAnimModel ? 1.35 : 1.15;
-      const scale = Math.min(bw / overlaySrc.width, bh / overlaySrc.height) * boost;
-      const dw = overlaySrc.width * scale, dh = overlaySrc.height * scale;
-      const dx = bx + (bw - dw) / 2, dy = by + (bh - dh) / 2;
-      ctx.save();
-      ctx.globalAlpha = parseFloat($("ghostAlpha").value) || 0.78;
-      ctx.shadowColor = "rgba(0,0,0,0.45)";
-      ctx.shadowBlur = 14;
-      ctx.drawImage(overlaySrc, dx, dy, dw, dh);
-      ctx.restore();
-    } else if (!cvData.bbox) {
+      bx = x0 * sx; by = y0 * sy; bw = (x1 - x0) * sx; bh = (y1 - y0) * sy;
+      hasBox = bw > 10 && bh > 10;
+
+      if ($("ghostOn").checked && hasBox && overlaySrc) {
+        ctx.save();
+        ctx.globalAlpha = parseFloat($("ghostAlpha").value) || 0.78;
+        ctx.shadowColor = "rgba(0,0,0,0.45)";
+        ctx.shadowBlur = 14;
+        const pRect = activeAnimModel && origamiPlayer?.getPaperCanvasRect ? origamiPlayer.getPaperCanvasRect() : null;
+        if (pRect) {
+          // Align the current folded paper region of #animCanvas 1-to-1 onto OpenCV's detected paper bbox
+          const scale = Math.min(bw / pRect.w, bh / pRect.h);
+          const ox = bx + (bw - pRect.w * scale) / 2 - pRect.x * scale;
+          const oy = by + (bh - pRect.h * scale) / 2 - pRect.y * scale;
+          ctx.drawImage(overlaySrc, ox, oy, overlaySrc.width * scale, overlaySrc.height * scale);
+        } else {
+          const scale = Math.min(bw / overlaySrc.width, bh / overlaySrc.height) * 1.15;
+          const dw = overlaySrc.width * scale, dh = overlaySrc.height * scale;
+          ctx.drawImage(overlaySrc, bx + (bw - dw) / 2, by + (bh - dh) / 2, dw, dh);
+        }
+        ctx.restore();
+      }
+    } else {
       cvSmooth.bbox = null;
     }
 
@@ -374,6 +385,39 @@ function drawOverlay(ctx, W, H, t) {
       ctx.closePath();
       ctx.stroke();
       ctx.restore();
+    }
+
+    // 1c) Crisp creasing line mapped directly onto the current paper's tight bbox (clipped to paper polygon)
+    const crease = activeAnimModel && origamiPlayer?.getCreaseLine ? origamiPlayer.getCreaseLine() : null;
+    if (crease && hasBox) {
+      const cx1 = bx + crease.x1 * bw, cy1 = by + crease.y1 * bh;
+      const cx2 = bx + crease.x2 * bw, cy2 = by + crease.y2 * bh;
+      const col = crease.mountain ? "#f97316" : "#38bdf8";
+      const dash = crease.mountain ? [lw * 4.5, lw * 2, lw * 1.2, lw * 2] : [lw * 4, lw * 2.5];
+
+      ctx.save();
+      if (cvData.polygon && cvData.polygon.length >= 3) {
+        ctx.beginPath();
+        cvData.polygon.forEach(([py, px], idx) => {
+          if (idx === 0) ctx.moveTo(px * sx, py * sy);
+          else ctx.lineTo(px * sx, py * sy);
+        });
+        ctx.closePath();
+        ctx.clip();
+      }
+      ctx.strokeStyle = "rgba(0,0,0,0.78)";
+      ctx.lineWidth = lw * 2.6;
+      ctx.lineCap = "round";
+      ctx.setLineDash(dash);
+      ctx.beginPath(); ctx.moveTo(cx1, cy1); ctx.lineTo(cx2, cy2); ctx.stroke();
+      ctx.strokeStyle = col;
+      ctx.shadowColor = col; ctx.shadowBlur = 14 * pulse;
+      ctx.lineWidth = lw * 1.4;
+      ctx.beginPath(); ctx.moveTo(cx1, cy1); ctx.lineTo(cx2, cy2); ctx.stroke();
+      ctx.restore();
+
+      const lbl = crease.mountain ? "CREASE BEHIND" : "CREASE HERE";
+      pillLabel(ctx, lbl, bx + crease.mx * bw - font * 2.8, by + crease.my * bh + font * 1.3, col, Math.round(font * 0.85));
     }
   }
 
