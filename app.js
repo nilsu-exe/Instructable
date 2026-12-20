@@ -569,12 +569,15 @@ function handleFeedback(fb) {
   const done = fb.step_complete && ((fb.confidence ?? 1) >= 0.75 || ++completeStreak >= 2);
   if (done) {
     completeStreak = 0;
+    const finishedNum = stepIdx + 1;
     if (stepIdx < plan.steps.length - 1) {
       const praise = fb.do_this;
+      showStepCheck(`Step ${finishedNum} complete!`);
       goToStep(stepIdx + 1, false);
       showFeedback({ status: "done", do_this: plan.steps[stepIdx].instruction, avoid_this: "", what_i_see: fb.what_i_see });
       speak(`${praise} Next: ${plan.steps[stepIdx].instruction}`, true);
     } else {
+      showStepCheck(`Finished ${plan.name}!`);
       clearOverlay();
       showFeedback({ status: "done", do_this: `🎉 Done — ${plan.name}!`, avoid_this: "", what_i_see: fb.what_i_see });
       speak(`${fb.do_this} You finished!`, true);
@@ -659,6 +662,18 @@ function showFeedback(fb) {
   $("avoidThis").textContent = fb.avoid_this ? "⚠ " + fb.avoid_this : "";
   $("seen").textContent = fb.what_i_see ? "I see: " + fb.what_i_see : "";
 }
+let checkTimer = null;
+function showStepCheck(label = "Step done!") {
+  const el = $("stepCheck");
+  if (!el) return;
+  $("stepCheckCap").textContent = label;
+  el.classList.remove("show");
+  void el.offsetWidth; // restart pop animation if triggered twice quickly
+  el.classList.add("show");
+  clearTimeout(checkTimer);
+  checkTimer = setTimeout(() => el.classList.remove("show"), 1300);
+}
+
 function toast(html, ms = 0) {
   $("toast").innerHTML = html; $("toast").hidden = false;
   if (ms) setTimeout(() => ($("toast").hidden = true), ms);
@@ -787,7 +802,10 @@ $("btnStart").onclick = async () => {
 };
 
 $("btnCheck").onclick = () => { if (!plan) return $("btnStart").click(); coachOnce(); };
-$("btnSkip").onclick = () => goToStep(stepIdx + 1);
+$("btnSkip").onclick = () => {
+  if (plan && stepIdx < plan.steps.length - 1) showStepCheck(`Step ${stepIdx + 1} complete!`);
+  goToStep(stepIdx + 1);
+};
 $("btnBack").onclick = () => goToStep(stepIdx - 1);
 $("btnRepeat").onclick = () => speak($("doThis").textContent, true);
 $("btnReset").onclick = () => { stopLive(); if (plan) goToStep(0); $("log").innerHTML = ""; $("settings").classList.remove("open"); };

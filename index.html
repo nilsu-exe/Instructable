@@ -34,6 +34,10 @@
   #rate.on::before { content:"● "; color:var(--red); }
   #ref { display:none; }
   #toast { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); background:rgba(0,0,0,.78); padding:14px 18px; border-radius:12px; font-weight:700; text-align:center; max-width:80%; }
+  #stepCheck { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%) scale(.5); opacity:0; pointer-events:none; display:flex; flex-direction:column; align-items:center; gap:8px; transition:transform .28s cubic-bezier(.22,1.4,.36,1), opacity .25s ease; z-index:5; }
+  #stepCheck.show { transform:translate(-50%,-50%) scale(1); opacity:1; }
+  #stepCheck .ring { width:104px; height:104px; border-radius:50%; background:rgba(34,197,94,.92); box-shadow:0 0 36px rgba(34,197,94,.75); display:grid; place-items:center; color:#04130a; font-size:56px; font-weight:900; line-height:1; }
+  #stepCheck .cap { background:rgba(0,0,0,.78); color:#eef0f5; padding:5px 14px; border-radius:999px; font-size:15px; font-weight:800; }
 
   /* bottom coaching sheet */
   #sheet { background:var(--panel); border-top:1px solid var(--line); padding:10px 14px; padding-bottom:max(10px, env(safe-area-inset-bottom)); flex:none; }
@@ -112,6 +116,7 @@
           <span id="rate" class="pill">paused</span>
         </div>
         <img id="ref" alt="" hidden />
+        <div id="stepCheck" aria-hidden="true"><div class="ring">✓</div><div class="cap" id="stepCheckCap">Step done!</div></div>
         <div id="toast" hidden></div>
       </div>
 
@@ -167,8 +172,8 @@
     </div>
   </div>
 
-<script src="origami-player.js?v=8"></script>
-<script src="presets.js?v=8"></script>
-<script src="app.js?v=8"></script>
+<script src="origami-player.js?v=9"></script>
+<script src="presets.js?v=9"></script>
+<script src="app.js?v=9"></script>
 </body>
 </html>
