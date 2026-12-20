@@ -34,61 +34,147 @@ def decode_jpeg(jpeg_bytes: bytes) -> np.ndarray | None:
     return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
-def detect_paper(img: np.ndarray) -> dict[str, Any]:
-    """Detect the largest bright/colored paper polygon on a contrasting background."""
+def _score_contour(
+    cnt: np.ndarray,
+    sw: int,
+    sh: int,
+    target_pt: tuple[float, float] | None = None,
+) -> tuple[float, np.ndarray] | None:
+    """Return (score, approx_poly) if contour looks like a real sheet of paper, else None."""
+    small_area = float(sw * sh)
+    area = cv2.contourArea(cnt)
+    frac = area / small_area
+    if frac < 0.03 or frac > 0.78:
+        return None
+
+    x, y, bw, bh = cv2.boundingRect(cnt)
+    touches = (x <= 2) + (y <= 2) + (x + bw >= sw - 2) + (y + bh >= sh - 2)
+    if touches >= 3:
+        return None
+
+    # Paper is a clean, solid polygon (hands/clothes/clutter have low solidity)
+    hull = cv2.convexHull(cnt)
+    hull_area = max(cv2.contourArea(hull), 1.0)
+    solidity = area / hull_area
+    if solidity < 0.76:
+        return None
+
+    peri = cv2.arcLength(cnt, True)
+    approx = cv2.approxPolyDP(cnt, 0.035 * peri, True)
+    n = len(approx)
+    if n < 3 or n > 8:
+        return None
+
+    rect = cv2.minAreaRect(cnt)
+    (_, _), (rw, rh), _ = rect
+    aspect = max(rw, rh, 1.0) / max(min(rw, rh), 1.0)
+    if aspect > 3.2:
+        return None
+
+    # Center proximity bonus (or proximity to user's tapped point)
+    cx = x + bw / 2.0
+    cy = y + bh / 2.0
+    ref_x = target_pt[0] if target_pt else sw / 2.0
+    ref_y = target_pt[1] if target_pt else sh / 2.0
+    dist = math.hypot((cx - ref_x) / sw, (cy - ref_y) / sh)
+
+    # Prefer solid 3-6 corner polygons near the center/tap point
+    poly_bonus = 1.25 if 3 <= n <= 5 else 1.0
+    score = (frac ** 0.7) * (solidity ** 2) * poly_bonus / (0.35 + dist)
+    return score, approx
+
+
+def sample_lab_color(img: np.ndarray, norm_y: int, norm_x: int) -> list[int]:
+    """Sample median Lab color in a small patch around a normalized (0-1000) tap point."""
+    h, w = img.shape[:2]
+    px = max(8, min(w - 9, int(round(norm_x * w / 1000.0))))
+    py = max(8, min(h - 9, int(round(norm_y * h / 1000.0))))
+    patch = img[py - 8 : py + 9, px - 8 : px + 9]
+    lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB)
+    med = np.median(lab.reshape(-1, 3), axis=0)
+    return [int(round(med[0])), int(round(med[1])), int(round(med[2]))]
+
+
+def detect_paper(
+    img: np.ndarray,
+    locked_lab: list[int] | None = None,
+    tap_norm: list[int] | None = None,
+) -> dict[str, Any]:
+    """
+    Detect the origami paper polygon.
+    - If `locked_lab` is provided (user tapped their paper), tracks that exact Lab color.
+    - Otherwise, uses edge-based + bright-paper contour candidates filtered by solidity,
+      polygon simplicity (3-8 corners), and center proximity so it ignores hands/desk/walls.
+    """
     h, w = img.shape[:2]
     frame_area = float(h * w)
 
-    # Work at a steady resolution for consistent morphology & speed
     scale = min(1.0, 480.0 / max(w, h))
     small = cv2.resize(img, (int(w * scale), int(h * scale))) if scale < 1.0 else img
     sh, sw = small.shape[:2]
-    small_area = float(sh * sw)
 
     blur = cv2.GaussianBlur(small, (5, 5), 0)
     lab = cv2.cvtColor(blur, cv2.COLOR_BGR2LAB)
-    hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
 
-    # Combine lightness (white paper) + saturation (colored paper) masks
-    l_chan = lab[:, :, 0]
-    s_chan = hsv[:, :, 1]
+    candidate_masks: list[np.ndarray] = []
 
-    _, mask_bright = cv2.threshold(l_chan, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    # Only include bright mask if the image isn't mostly bright background
-    if np.mean(mask_bright > 0) > 0.72:
-        mask_bright = cv2.inRange(l_chan, 175, 255)
+    if locked_lab and len(locked_lab) == 3:
+        # User tapped the paper -> segment pixels close to that exact Lab color
+        diff = lab.astype(np.float32) - np.array(locked_lab, dtype=np.float32)
+        # Weight chroma (a, b) slightly more than lightness (L) to tolerate shadows
+        dist_img = np.sqrt((diff[:, :, 0] * 0.65) ** 2 + (diff[:, :, 1] * 1.2) ** 2 + (diff[:, :, 2] * 1.2) ** 2)
+        for thresh in (22.0, 32.0):
+            m = (dist_img < thresh).astype(np.uint8) * 255
+            m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, kernel, iterations=2)
+            m = cv2.morphologyEx(m, cv2.MORPH_OPEN, kernel, iterations=1)
+            candidate_masks.append(m)
+    else:
+        # Auto mode: combine Canny edges (clean paper borders) + bright low-saturation white paper
+        gray = cv2.cvtColor(blur, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray, 45, 130)
+        edges = cv2.dilate(edges, kernel, iterations=2)
+        edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
+        candidate_masks.append(edges)
 
-    _, mask_color = cv2.threshold(s_chan, 55, 255, cv2.THRESH_BINARY)
-    mask = cv2.bitwise_or(mask_bright, mask_color)
+        # Bright white paper (high L, low chroma around neutral 128,128)
+        l_ch, a_ch, b_ch = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+        chroma = np.hypot(a_ch.astype(np.float32) - 128.0, b_ch.astype(np.float32) - 128.0)
+        white_mask = ((l_ch > 165) & (chroma < 22)).astype(np.uint8) * 255
+        white_mask = cv2.morphologyEx(white_mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+        white_mask = cv2.morphologyEx(white_mask, cv2.MORPH_OPEN, kernel, iterations=1)
+        candidate_masks.append(white_mask)
 
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
+        # Vivid origami paper (high saturation, excluding human skin hue ~5-25 with moderate sat)
+        hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
+        vivid_mask = ((hsv[:, :, 1] > 110) & (hsv[:, :, 2] > 60)).astype(np.uint8) * 255
+        vivid_mask = cv2.morphologyEx(vivid_mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+        vivid_mask = cv2.morphologyEx(vivid_mask, cv2.MORPH_OPEN, kernel, iterations=1)
+        candidate_masks.append(vivid_mask)
 
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    target_pt = None
+    if tap_norm and len(tap_norm) == 2:
+        target_pt = (tap_norm[1] * sw / 1000.0, tap_norm[0] * sh / 1000.0)
 
     best_cnt = None
-    best_area = 0.0
-    for cnt in contours:
-        area = cv2.contourArea(cnt)
-        frac = area / small_area
-        if frac < 0.035 or frac > 0.85:
-            continue
-        x, y, bw, bh = cv2.boundingRect(cnt)
-        # Skip contours that touch all 4 edges (likely the whole table)
-        touches = (x <= 2) + (y <= 2) + (x + bw >= sw - 2) + (y + bh >= sh - 2)
-        if touches >= 3:
-            continue
-        if area > best_area:
-            best_area = area
-            best_cnt = cnt
+    best_score = -1.0
+    for mask in candidate_masks:
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in contours:
+            scored = _score_contour(cnt, sw, sh, target_pt)
+            if scored is None:
+                continue
+            sc, _ = scored
+            if sc > best_score:
+                best_score = sc
+                best_cnt = cnt
 
     if best_cnt is None:
         return {
             "found": False,
             "shape": "none",
             "vertex_count": 0,
-            "summary": "No paper clearly detected. Place the paper on a darker surface in the center of the camera.",
+            "summary": "No paper clearly detected. Tap directly on the paper on screen to lock onto it.",
             "polygon": [],
             "bbox": None,
             "landmarks": {},
@@ -238,6 +324,7 @@ def build_origami_guide(geom: dict[str, Any], step_idx: int, preset_id: str = "o
     points: list[dict[str, Any]] = []
     arrow: dict[str, Any] | None = None
     fold_line: list[int] | None = None
+    fold_type = "valley"
     local_hint = ""
     local_status = "on_track"
 
@@ -289,6 +376,7 @@ def build_origami_guide(geom: dict[str, Any], step_idx: int, preset_id: str = "o
                 {"pos": dest, "label": "Nose", "kind": "destination"},
             ]
         else:
+            fold_type = "mountain"
             fy = y0 + int(bh * 0.14)
             fold_line = [fy, x0 + int(bw * 0.20), fy, x1 - int(bw * 0.20)]
             arrow = {"from": [y0, cx], "to": [y0 + int(bh * 0.25), cx], "label": "Tuck behind"}
@@ -329,9 +417,11 @@ def build_origami_guide(geom: dict[str, Any], step_idx: int, preset_id: str = "o
                 {"pos": dest, "label": "Centre line", "kind": "destination"},
             ]
         elif step_idx == 4:
+            fold_type = "turn_over"
             arrow = {"from": [cy, x0 + int(bw * 0.25)], "to": [cy, x1 - int(bw * 0.25)], "label": "Turn over"}
             points = [{"pos": lm["center"], "label": "Flip over", "kind": "target"}]
         elif step_idx == 5:
+            fold_type = "mountain"
             fy = y0 + int(bh * 0.16)
             fold_line = [fy, x0 + int(bw * 0.15), fy, x1 - int(bw * 0.15)]
             arrow = {"from": [y0, x0 + int(bw * 0.30)], "to": [fy + int(bh * 0.10), x0 + int(bw * 0.30)], "label": "Tuck behind"}
@@ -340,11 +430,13 @@ def build_origami_guide(geom: dict[str, Any], step_idx: int, preset_id: str = "o
                 {"pos": [y0, x1 - int(bw * 0.30)], "label": "Top right", "kind": "target"},
             ]
         elif step_idx == 6:
+            fold_type = "mountain"
             fx = x0 + int(bw * 0.12)
             fold_line = [y0 + int(bh * 0.25), fx, y0 + int(bh * 0.55), fx]
             arrow = {"from": lm["left"], "to": [lm["left"][0], fx + int(bw * 0.10)], "label": "Tuck behind"}
             points = [{"pos": lm["left"], "label": "Left point", "kind": "target"}]
         else:
+            fold_type = "mountain"
             fx = x1 - int(bw * 0.12)
             fold_line = [y0 + int(bh * 0.25), fx, y0 + int(bh * 0.55), fx]
             arrow = {"from": lm["right"], "to": [lm["right"][0], fx - int(bw * 0.10)], "label": "Tuck behind"}
@@ -382,6 +474,7 @@ def build_origami_guide(geom: dict[str, Any], step_idx: int, preset_id: str = "o
                 {"pos": [cy, fx - int(bw * 0.12)], "label": "Inward", "kind": "destination"},
             ]
         elif step_idx == 4:
+            fold_type = "mountain"
             fold_line = [cy, x0, cy, x1]
             arrow = {"from": [y1 - int(bh * 0.15), cx], "to": [y0 + int(bh * 0.20), cx], "label": "Bottom behind"}
             points = [{"pos": [y1 - int(bh * 0.15), cx], "label": "Fold behind", "kind": "target"}]
@@ -485,10 +578,12 @@ def build_origami_guide(geom: dict[str, Any], step_idx: int, preset_id: str = "o
         "shape": shape,
         "vertex_count": geom["vertex_count"],
         "summary": geom["summary"],
+        "bbox": geom["bbox"],
         "polygon": geom["polygon"],
         "points": points,
         "arrow": arrow,
         "fold_line": fold_line,
+        "fold_type": fold_type,
         "local_hint": local_hint,
         "local_status": local_status,
     }

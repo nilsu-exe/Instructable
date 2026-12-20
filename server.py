@@ -253,6 +253,8 @@ ORIGAMI_PRESETS = {"dog-face", "heart", "whale", "origami-cup"}
 async def ws_track(ws: WebSocket) -> None:
     """Real-time OpenCV tracker: browser sends small JPEG frames, gets back AR arrows & fold lines."""
     await ws.accept()
+    locked_lab: list[int] | None = None
+    tap_norm: list[int] | None = None
     try:
         while True:
             msg = await ws.receive_json()
@@ -260,16 +262,25 @@ async def ws_track(ws: WebSocket) -> None:
             step_idx = int(msg.get("step_idx", 0))
             preset_id = msg.get("preset_id", "")
 
+            if msg.get("unlock"):
+                locked_lab = None
+                tap_norm = None
+
             if not b64:
-                await ws.send_json({"found": False})
+                await ws.send_json({"found": False, "locked": locked_lab is not None})
                 continue
 
             img = vision.decode_jpeg(base64.b64decode(b64))
             if img is None:
-                await ws.send_json({"found": False})
+                await ws.send_json({"found": False, "locked": locked_lab is not None})
                 continue
 
-            geom = vision.detect_paper(img)
+            tap = msg.get("tap")
+            if isinstance(tap, list) and len(tap) == 2:
+                tap_norm = [int(tap[0]), int(tap[1])]
+                locked_lab = vision.sample_lab_color(img, tap_norm[0], tap_norm[1])
+
+            geom = vision.detect_paper(img, locked_lab=locked_lab, tap_norm=tap_norm)
             if preset_id in ORIGAMI_PRESETS:
                 guide = vision.build_origami_guide(geom, step_idx, preset_id)
             else:
@@ -277,6 +288,7 @@ async def ws_track(ws: WebSocket) -> None:
                     "found": geom["found"],
                     "shape": geom.get("shape", "none"),
                     "summary": geom.get("summary", ""),
+                    "bbox": geom.get("bbox"),
                     "polygon": geom.get("polygon", []),
                     "points": [],
                     "arrow": None,
@@ -284,6 +296,7 @@ async def ws_track(ws: WebSocket) -> None:
                     "local_hint": "",
                     "local_status": "on_track" if geom["found"] else "unclear",
                 }
+            guide["locked"] = locked_lab is not None
             await ws.send_json(guide)
     except WebSocketDisconnect:
         pass

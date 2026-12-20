@@ -12,11 +12,22 @@ $("model").value = LS.get("model", "gemini-2.5-flash-lite");
 $("minInterval").value = LS.get("minInterval", "3.0");
 $("mirror").checked = LS.get("mirror", String(!isMobile)) === "true";
 $("speakOn").checked = LS.get("speak", "true") === "true";
+$("ghostOn").checked = LS.get("ghostOn", "true") === "true";
+$("ghostAlpha").value = LS.get("ghostAlpha", "0.55");
 $("apiKey").onchange = () => LS.set("key", $("apiKey").value.trim());
 $("model").onchange = () => LS.set("model", $("model").value.trim());
 $("minInterval").onchange = () => LS.set("minInterval", $("minInterval").value);
 $("mirror").onchange = () => LS.set("mirror", $("mirror").checked);
 $("speakOn").onchange = () => LS.set("speak", $("speakOn").checked);
+function syncGhostBtn() {
+  const on = $("ghostOn").checked;
+  $("btnGhost").textContent = on ? "👻 On" : "👻 Off";
+  $("btnGhost").style.background = on ? "#1d4ed8" : "#2b3140";
+}
+$("ghostOn").onchange = () => { LS.set("ghostOn", $("ghostOn").checked); syncGhostBtn(); };
+$("ghostAlpha").oninput = () => LS.set("ghostAlpha", $("ghostAlpha").value);
+$("btnGhost").onclick = () => { $("ghostOn").checked = !$("ghostOn").checked; $("ghostOn").onchange(); };
+syncGhostBtn();
 $("btnSettings").onclick = () => $("settings").classList.add("open");
 $("btnClose").onclick = () => $("settings").classList.remove("open");
 $("settings").onclick = (e) => { if (e.target.id === "settings") $("settings").classList.remove("open"); };
@@ -106,7 +117,62 @@ function refB64() {
 let cvWs = null;
 let cvInFlight = false;
 let cvData = null;        // latest guide from Python OpenCV
-let cvSmooth = { arrow: null, foldLine: null, points: [] };
+let cvSmooth = { bbox: null, arrow: null, foldLine: null, points: [] };
+let ghostCanvas = null;   // background-stripped step diagram for on-paper AR overlay
+
+function buildGhostFromRef(img) {
+  try {
+    const w = img.naturalWidth, h = img.naturalHeight;
+    if (!w || !h) { ghostCanvas = null; return; }
+    // Crop out top title bar (~12% height) so only the origami shape overlays the paper
+    const topCrop = Math.round(h * 0.12);
+    const ch = h - topCrop;
+    const c = document.createElement("canvas");
+    c.width = w; c.height = ch;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(img, 0, topCrop, w, ch, 0, 0, w, ch);
+    const id = ctx.getImageData(0, 0, w, ch);
+    const d = id.data;
+    // Flood-fill from outer border to strip only the card background (keeps white paper interior)
+    const bgR = d[0], bgG = d[1], bgB = d[2];
+    const isBg = (i) => Math.abs(d[i] - bgR) + Math.abs(d[i + 1] - bgG) + Math.abs(d[i + 2] - bgB) < 30;
+    const seen = new Uint8Array(w * ch);
+    const stack = [];
+    for (let x = 0; x < w; x++) { stack.push(x, (ch - 1) * w + x); }
+    for (let y = 0; y < ch; y++) { stack.push(y * w, y * w + (w - 1)); }
+    let minX = w, minY = ch, maxX = 0, maxY = 0;
+    while (stack.length) {
+      const p = stack.pop();
+      if (seen[p]) continue;
+      seen[p] = 1;
+      const i = p * 4;
+      if (!isBg(i)) continue;
+      d[i + 3] = 0;
+      const x = p % w, y = (p - x) / w;
+      if (x > 0) stack.push(p - 1);
+      if (x < w - 1) stack.push(p + 1);
+      if (y > 0) stack.push(p - w);
+      if (y < ch - 1) stack.push(p + w);
+    }
+    // Tightly crop to non-transparent shape bounds so it aligns cleanly with the paper bbox
+    for (let y = 0; y < ch; y++) {
+      for (let x = 0; x < w; x++) {
+        if (d[(y * w + x) * 4 + 3] > 20) {
+          if (x < minX) minX = x; if (x > maxX) maxX = x;
+          if (y < minY) minY = y; if (y > maxY) maxY = y;
+        }
+      }
+    }
+    ctx.putImageData(id, 0, 0);
+    if (maxX <= minX || maxY <= minY) { ghostCanvas = c; return; }
+    const out = document.createElement("canvas");
+    out.width = maxX - minX + 1; out.height = maxY - minY + 1;
+    out.getContext("2d").drawImage(c, minX, minY, out.width, out.height, 0, 0, out.width, out.height);
+    ghostCanvas = out;
+  } catch {
+    ghostCanvas = null;
+  }
+}
 
 function connectTracker() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -128,16 +194,19 @@ function connectTracker() {
   cvWs.onerror = () => { cvInFlight = false; };
 }
 
+let pendingTap = null;
+let pendingUnlock = false;
+
 function updateCvHud(d) {
   if (!d || !d.found) {
-    $("cvPill").textContent = "CV: no paper";
+    $("cvPill").textContent = d?.locked ? "🔒 lost paper (tap to unlock)" : "CV: tap your paper";
     $("cvPill").style.color = "#f59e0b";
     return;
   }
-  $("cvPill").textContent = `CV: ${d.shape || "tracked"}`;
+  const lock = d.locked ? "🔒 " : "";
+  $("cvPill").textContent = `${lock}CV: ${d.shape || "paper"}`;
   $("cvPill").style.color = d.local_status === "mistake" ? "#f59e0b" : "#22d3ee";
 
-  // Instant local OpenCV warning if a clear geometric mistake is spotted
   if (d.local_status === "mistake" && d.local_hint) {
     $("avoidThis").textContent = "⚠ " + d.local_hint;
   } else if (d.local_hint && !lastFb) {
@@ -145,15 +214,41 @@ function updateCvHud(d) {
   }
 }
 
+// Click/tap directly on the paper in the video to lock OpenCV onto that paper's exact color
+view.style.cursor = "crosshair";
+view.addEventListener("click", (e) => {
+  if (!view.width || !view.height) return;
+  const rect = view.getBoundingClientRect();
+  // Account for object-fit: contain letterboxing
+  const scale = Math.min(rect.width / view.width, rect.height / view.height);
+  const drawW = view.width * scale, drawH = view.height * scale;
+  const offX = (rect.width - drawW) / 2, offY = (rect.height - drawH) / 2;
+  const rx = (e.clientX - rect.left - offX) / drawW;
+  const ry = (e.clientY - rect.top - offY) / drawH;
+  if (rx < 0 || rx > 1 || ry < 0 || ry > 1) return;
+  pendingTap = [Math.round(ry * 1000), Math.round(rx * 1000)];
+  pendingUnlock = false;
+  toast("🔒 Locked onto paper! (Tap CV badge to reset)", 1800);
+});
+
+$("cvPill").addEventListener("click", () => {
+  pendingUnlock = true;
+  pendingTap = null;
+  toast("🔓 Auto paper tracking", 1400);
+});
+
 // Stream lightweight frames to Python OpenCV at ~7 FPS
 setInterval(() => {
   if (!video.videoWidth || !cvWs || cvWs.readyState !== 1 || cvInFlight) return;
   cvInFlight = true;
-  cvWs.send(JSON.stringify({
+  const payload = {
     jpeg_b64: captureJpeg(360, 0.6, cvSnap),
     step_idx: stepIdx,
     preset_id: $("preset").value || "",
-  }));
+  };
+  if (pendingTap) { payload.tap = pendingTap; pendingTap = null; }
+  if (pendingUnlock) { payload.unlock = true; pendingUnlock = false; }
+  cvWs.send(JSON.stringify(payload));
 }, 140);
 
 // ============================================================
@@ -180,7 +275,7 @@ function setAiOverlay(fb) {
   } else aiArrow = null;
   aiOverlayAt = Date.now();
 }
-function clearOverlay() { aiBoxes = []; aiArrow = null; cvSmooth = { arrow: null, foldLine: null, points: [] }; }
+function clearOverlay() { aiBoxes = []; aiArrow = null; cvSmooth = { bbox: null, arrow: null, foldLine: null, points: [] }; }
 
 function lerpArr(cur, tgt, alpha = 0.28) {
   if (!cur || cur.length !== tgt.length) return tgt.slice();
@@ -193,14 +288,30 @@ function drawOverlay(ctx, W, H, t) {
   const font = Math.max(14, Math.round(W / 40));
   const pulse = 0.65 + 0.35 * Math.sin(t / 200);
 
-  // 1) Live OpenCV polygon + fold line + arrow + glowing corner markers
+  // 1) Live OpenCV on-paper overlay image (fold lines & arrows are baked cleanly into the diagram)
   const hasCv = cvData && cvData.found;
   if (hasCv) {
-    // Paper contour outline
+    // 1a) Translucent step diagram (with exact fold line & arrow) overlaid directly ON the paper
+    if ($("ghostOn").checked && ghostCanvas && cvData.bbox && cvData.bbox.length === 4) {
+      cvSmooth.bbox = lerpArr(cvSmooth.bbox, cvData.bbox, 0.22);
+      const [y0, x0, y1, x1] = cvSmooth.bbox;
+      const bx = x0 * sx, by = y0 * sy, bw = (x1 - x0) * sx, bh = (y1 - y0) * sy;
+      const scale = Math.min(bw / ghostCanvas.width, bh / ghostCanvas.height);
+      const dw = ghostCanvas.width * scale, dh = ghostCanvas.height * scale;
+      const dx = bx + (bw - dw) / 2, dy = by + (bh - dh) / 2;
+      ctx.save();
+      ctx.globalAlpha = parseFloat($("ghostAlpha").value) || 0.55;
+      ctx.drawImage(ghostCanvas, dx, dy, dw, dh);
+      ctx.restore();
+    } else if (!cvData.bbox) {
+      cvSmooth.bbox = null;
+    }
+
+    // 1b) Subtle paper contour outline so you know OpenCV is locked onto the paper
     if (cvData.polygon && cvData.polygon.length >= 3) {
       ctx.save();
-      ctx.strokeStyle = cvData.local_status === "mistake" ? "#f59e0b" : "rgba(34,211,238,0.85)";
-      ctx.lineWidth = lw * 0.9;
+      ctx.strokeStyle = cvData.local_status === "mistake" ? "rgba(245,158,11,0.85)" : "rgba(34,211,238,0.55)";
+      ctx.lineWidth = lw * 0.7;
       ctx.beginPath();
       cvData.polygon.forEach(([py, px], idx) => {
         if (idx === 0) ctx.moveTo(px * sx, py * sy);
@@ -210,54 +321,6 @@ function drawOverlay(ctx, W, H, t) {
       ctx.stroke();
       ctx.restore();
     }
-
-    // Dashed fold crease line
-    if (cvData.fold_line && cvData.fold_line.length === 4) {
-      cvSmooth.foldLine = lerpArr(cvSmooth.foldLine, cvData.fold_line, 0.3);
-      const [y1, x1, y2, x2] = cvSmooth.foldLine;
-      ctx.save();
-      ctx.strokeStyle = "rgba(255,255,255,0.85)";
-      ctx.lineWidth = lw;
-      ctx.setLineDash([lw * 3, lw * 2.5]);
-      ctx.beginPath();
-      ctx.moveTo(x1 * sx, y1 * sy);
-      ctx.lineTo(x2 * sx, y2 * sy);
-      ctx.stroke();
-      ctx.restore();
-    } else {
-      cvSmooth.foldLine = null;
-    }
-
-    // OpenCV animated arrow
-    if (cvData.arrow && cvData.arrow.from && cvData.arrow.to) {
-      const tgt = [...cvData.arrow.from, ...cvData.arrow.to];
-      cvSmooth.arrow = lerpArr(cvSmooth.arrow, tgt, 0.3);
-      drawArrow(ctx, cvSmooth.arrow, cvData.arrow.label || "", sx, sy, lw, font, t, 1.0);
-    } else {
-      cvSmooth.arrow = null;
-    }
-
-    // OpenCV corner / landmark dots
-    const pts = cvData.points || [];
-    pts.forEach((p, idx) => {
-      const prev = cvSmooth.points[idx];
-      const cur = lerpArr(prev, p.pos, 0.3);
-      cvSmooth.points[idx] = cur;
-      const cx = cur[1] * sx, cy = cur[0] * sy;
-      const col = KIND_COLOR[p.kind] || "#22d3ee";
-      const r = lw * (2.6 + 1.1 * pulse);
-      ctx.save();
-      ctx.strokeStyle = col; ctx.fillStyle = col;
-      ctx.shadowColor = col; ctx.shadowBlur = 20 * pulse;
-      ctx.lineWidth = lw;
-      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
-      ctx.globalAlpha = 0.25; ctx.fill();
-      ctx.globalAlpha = 1; ctx.shadowBlur = 0;
-      ctx.beginPath(); ctx.arc(cx, cy, lw * 1.1, 0, Math.PI * 2); ctx.fill();
-      if (p.label) pillLabel(ctx, p.label, cx - font * 2, cy - r - font * 0.4, col, font);
-      ctx.restore();
-    });
-    if (cvSmooth.points.length > pts.length) cvSmooth.points.length = pts.length;
   }
 
   // 2) Gemini boxes/arrows (used in "Any task" mode when OpenCV has no step-specific guide)
@@ -549,7 +612,12 @@ function goToStep(i, announce = true) {
   $("stepTitle").textContent = `${plan.name} · step ${stepIdx + 1}/${plan.steps.length}: ${s.title}`;
   const img = $("ref");
   img.hidden = true;
-  if (s.image) { img.onload = () => (img.hidden = false); img.onerror = () => (img.hidden = true); img.src = s.image; }
+  ghostCanvas = null;
+  if (s.image) {
+    img.onload = () => { img.hidden = false; buildGhostFromRef(img); };
+    img.onerror = () => { img.hidden = true; ghostCanvas = null; };
+    img.src = s.image;
+  }
   if (announce) {
     showFeedback({ status: "on_track", do_this: s.instruction, avoid_this: "", what_i_see: "" });
     speak(`Step ${stepIdx + 1}. ${s.instruction}`, true);
