@@ -529,7 +529,6 @@ async function postJson(url, body, timeoutMs = 22000) {
 async function coachOnce() {
   if (busy || !plan || !video.videoWidth) return;
   const key = $("apiKey").value.trim();
-  if (!key) { $("settings").classList.add("open"); toast("Paste your free Gemini API key in ⚙ settings.", 3000); return; }
 
   busy = true;
   const sentAt = Date.now(), stepAtSend = stepIdx;
@@ -565,6 +564,10 @@ async function coachOnce() {
       setStatus("ERROR", "var(--red)");
       $("doThis").textContent = e.message;
       log("error: " + e.message);
+      if (e.status === 400 && /API key/i.test(e.message)) {
+        stopLive();
+        $("settings").classList.add("open");
+      }
     }
   } finally {
     busy = false;
@@ -791,7 +794,6 @@ $("btnStart").onclick = async () => {
     if (!goal) { $("goal").focus(); return; }
     if (!video.videoWidth) return toast("Camera not ready yet.", 2000);
     const key = $("apiKey").value.trim();
-    if (!key) { $("settings").classList.add("open"); return; }
     toast("🧠 Planning steps for:<br>" + goal);
     try {
       const res = await postJson("/api/plan", {
@@ -803,7 +805,11 @@ $("btnStart").onclick = async () => {
       if (!res.plan?.steps?.length) throw new Error("No steps returned");
       loadPlan(res.plan);
       $("toast").hidden = true;
-    } catch (e) { toast("Couldn't plan: " + e.message, 5000); return; }
+    } catch (e) {
+      if (e.status === 400 && /API key/i.test(e.message)) $("settings").classList.add("open");
+      toast("Couldn't plan: " + e.message, 5000);
+      return;
+    }
   }
   const s = plan.steps[stepIdx];
   showFeedback({ status: "on_track", do_this: s.instruction, avoid_this: "", what_i_see: "" });
